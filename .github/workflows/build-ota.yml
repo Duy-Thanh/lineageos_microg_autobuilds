@@ -146,30 +146,29 @@ jobs:
         run: |
           set -euo pipefail
           avbroot ota extract --input original_ota.zip --directory extracted --partition product
+          IMG="$PWD/extracted/product.img"
 
-          IMG=extracted/product.img
-          FSTYPE=$(sudo blkid -o value -s TYPE "$IMG" || true)
+          # Split the AVB footer off: produces raw.img + avb.toml in product_avb/
+          mkdir -p product_avb
+          (cd product_avb && avbroot avb unpack -i "$IMG") || {
+            echo "::error::avbroot avb unpack failed"; avbroot avb unpack --help; exit 1; }
+          ls -l product_avb
+          cat product_avb/avb.toml
+
+          RAW=product_avb/raw.img
+          FSTYPE=$(sudo blkid -o value -s TYPE "$RAW" || true)
           echo "Detected product filesystem: ${FSTYPE:-unknown}"
-          file "$IMG"
 
           ROOT=product_root
+          mkdir -p "$ROOT"
           case "$FSTYPE" in
             ext4)
-              # Drop the AVB footer/hashtree past the end of the filesystem, then grow for room
-              BLOCKS=$(sudo dumpe2fs -h "$IMG" 2>/dev/null | awk -F: '/^Block count/{gsub(/ /,"",$2);print $2}')
-              BSIZE=$(sudo dumpe2fs -h "$IMG" 2>/dev/null | awk -F: '/^Block size/{gsub(/ /,"",$2);print $2}')
-              cp "$IMG" product_patched.img
-              truncate -s $((BLOCKS * BSIZE)) product_patched.img
-              sudo e2fsck -fy product_patched.img || [ $? -le 1 ]
-              # Android ext4 images may be marked read-only
-              sudo tune2fs -O ^read-only product_patched.img 2>/dev/null || true
-              truncate -s +256M product_patched.img
-              sudo resize2fs product_patched.img
-              mkdir -p "$ROOT"
-              sudo mount -o loop,rw product_patched.img "$ROOT"
+              sudo e2fsck -fy "$RAW" || [ $? -le 1 ]
+              sudo tune2fs -O ^read-only "$RAW" 2>/dev/null || true
+              sudo mount -o loop,rw "$RAW" "$ROOT"
               ;;
             erofs)
-              sudo fsck.erofs --extract="$ROOT" --xattrs "$IMG"
+              sudo fsck.erofs --extract="$ROOT" --xattrs "$RAW"
               ;;
             *)
               echo "::error::Unsupported product filesystem: '${FSTYPE}'"; exit 1 ;;
@@ -203,18 +202,26 @@ jobs:
           done < microg_plan.tsv
 
           if [ "$FSTYPE" = ext4 ]; then
+            df -h "$ROOT"
             sudo umount "$ROOT"
-            sudo e2fsck -fy product_patched.img || [ $? -le 1 ]
-            sudo resize2fs -M product_patched.img   # shrink back to minimum
-            sudo e2fsck -fy product_patched.img || [ $? -le 1 ]
+            sudo e2fsck -fy "$RAW" || [ $? -le 1 ]
+            PACK_ARGS=()                      # same size as the original: keep partition size
           else
-            sudo mkfs.erofs -zlz4hc,9 -T 1230768000 --mount-point=/product product_patched.img "$ROOT/"
+            sudo rm -f "$RAW"
+            sudo mkfs.erofs -zlz4hc,9 -T 1230768000 --mount-point=/product "$RAW" "$ROOT/"
+            PACK_ARGS=(--recompute-size)      # new EROFS image has a different size
           fi
-          sudo chown "$USER:$USER" product_patched.img
+          sudo chown "$USER:$USER" "$RAW"
+
+          # Rebuild hashtree + footer with the original parameters from avb.toml
+          (cd product_avb && avbroot avb pack -o "$PWD/../product_patched.img" "${PACK_ARGS[@]}") || {
+            echo "::error::avbroot avb pack failed"; avbroot avb pack --help; exit 1; }
+          avbroot avb info -i product_patched.img
 
           ORIG=$(stat -c %s "$IMG")
           NEW=$(stat -c %s product_patched.img)
           echo "Original product: $ORIG bytes | Patched product: $NEW bytes | Delta: $((NEW - ORIG)) bytes"
+          [ "$FSTYPE" != ext4 ] || [ "$NEW" -eq "$ORIG" ] || { echo "::error::ext4 image size changed"; exit 1; }
 
       - name: Re-sign the full OTA package with avbroot
         if: steps.check_ota.outputs.exists == 'false'
