@@ -19,6 +19,8 @@ jobs:
     env:
       DEVICE: lynx
       GH_REPO: ${{ github.repository }}
+      # Product makefile from android_vendor_partner_gms that defines what gets installed
+      GMS_PRODUCT_MK: products/gms.mk
     defaults:
       run:
         shell: bash
@@ -31,13 +33,13 @@ jobs:
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android
           df -h
 
-      - name: Install tools (avbroot, erofs-utils, jq, attr)
+      - name: Install tools (avbroot, erofs-utils, e2fsprogs, apksigner, jq, attr)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y erofs-utils attr jq curl unzip
+          sudo apt-get install -y erofs-utils e2fsprogs attr jq curl unzip apksigner
           fsck.erofs --help 2>&1 | head -n 3 || true
 
           gh release download \
@@ -48,6 +50,7 @@ jobs:
           unzip -o avbroot.zip -d avbroot_dl
           sudo install -m 0755 avbroot_dl/avbroot /usr/local/bin/avbroot
           avbroot --version
+          java -version
 
       - name: Check for the latest LineageOS build for ${{ env.DEVICE }}
         id: check_ota
@@ -103,27 +106,45 @@ jobs:
           fi
 
           # Fake a minimal source-tree layout so the repo's own vendorsetup.sh runs unmodified
-          mkdir -p gms_top/vendor gms_top/prebuilts/sdk/tools/linux/lib
-          git clone --depth=1 https://github.com/lineageos4microg/android_vendor_partner_gms.git gms_top/vendor/partner_gms
+          GMS=gms_top/vendor/partner_gms
+          LIB=gms_top/prebuilts/sdk/tools/linux/lib
+          mkdir -p gms_top/vendor "$LIB"
+          git clone --depth=1 https://github.com/lineageos4microg/android_vendor_partner_gms.git "$GMS"
 
-          sudo apt-get install -y apksigner
-          JAR=$(dpkg -L apksigner | grep -m1 '/apksigner\.jar$')
-          [ -n "$JAR" ] || { echo "::error::apksigner.jar not found"; exit 1; }
-          ln -s "$JAR" gms_top/prebuilts/sdk/tools/linux/lib/apksigner.jar
+          # Link apksigner.jar plus every jar it depends on (Class-Path is resolved relative to the link)
+          JARS=$(dpkg -L apksigner libapksig-java | grep '\.jar$' || true)
+          echo "$JARS" | grep -q '/apksigner\.jar$' || { echo "::error::apksigner.jar not found"; exit 1; }
+          for j in $JARS; do ln -sf "$j" "$LIB/"; done
+          ls -l "$LIB"
 
           # Downloads every APK and verifies its signer, exactly like a LineageOS for microG build
           (cd gms_top && bash vendor/partner_gms/vendorsetup.sh)
 
-          python3 -I .github/scripts/microg_plan.py gms_top/vendor/partner_gms \
-            gms_top/vendor/partner_gms/products/gms.mk > microg_plan.tsv
+          python3 -I .github/scripts/microg_plan.py "$GMS" "$GMS/$GMS_PRODUCT_MK" > microg_plan.tsv
+          [ -s microg_plan.tsv ] || { echo "::error::microg_plan.tsv is empty"; exit 1; }
           echo "=== microG install plan ==="
           column -t -s $'\t' microg_plan.tsv
+
+          # Every APK in the plan must exist and be a valid zip before we touch the image
+          PLANNED=0; PRESENT=0
+          while IFS=$'\t' read -r src dest; do
+            case "$src" in
+              *.apk)
+                PLANNED=$((PLANNED + 1))
+                if [ -f "$src" ] && unzip -tq "$src" >/dev/null 2>&1; then
+                  PRESENT=$((PRESENT + 1))
+                else
+                  echo "::error::APK missing or invalid: $src"
+                fi ;;
+            esac
+          done < microg_plan.tsv
+          echo "APKs planned: $PLANNED | downloaded and valid: $PRESENT"
+          [ "$PLANNED" -gt 0 ] && [ "$PLANNED" -eq "$PRESENT" ] || exit 1
 
       - name: Extract product.img, add microG, and repack
         if: steps.check_ota.outputs.exists == 'false'
         run: |
           set -euo pipefail
-          sudo apt-get install -y e2fsprogs
           avbroot ota extract --input original_ota.zip --directory extracted --partition product
 
           IMG=extracted/product.img
@@ -140,7 +161,7 @@ jobs:
               cp "$IMG" product_patched.img
               truncate -s $((BLOCKS * BSIZE)) product_patched.img
               sudo e2fsck -fy product_patched.img || [ $? -le 1 ]
-              # Android ext4 images may be marked read-only / shared_blocks
+              # Android ext4 images may be marked read-only
               sudo tune2fs -O ^read-only product_patched.img 2>/dev/null || true
               truncate -s +256M product_patched.img
               sudo resize2fs product_patched.img
@@ -154,26 +175,9 @@ jobs:
               echo "::error::Unsupported product filesystem: '${FSTYPE}'"; exit 1 ;;
           esac
 
-          CTX=$(sudo getfattr --only-values -n security.selinux "$ROOT/etc" 2>/dev/null || true)
+          CTX=$(sudo getfattr --only-values -n security.selinux "$ROOT/etc" 2>/dev/null | tr -d '\0' || true)
           [ -n "$CTX" ] || { echo "::error::SELinux xattrs missing on product"; exit 1; }
           echo "Sample context for /product/etc: $CTX"
-
-          M=microg_repo
-          # source file -> destination path inside /product (mirrors the Android.mk files)
-          declare -A FILES=(
-            ["$M/GmsCore/GmsCore.apk"]="priv-app/GmsCore/GmsCore.apk"
-            ["$M/FakeStore/FakeStore.apk"]="priv-app/FakeStore/FakeStore.apk"
-            ["$M/GmsCore/privapp-permissions-com.google.android.gms.xml"]="etc/permissions/privapp-permissions-com.google.android.gms.xml"
-            ["$M/GmsCore/default-permissions-com.google.android.gms.xml"]="etc/default-permissions/default-permissions-com.google.android.gms.xml"
-            ["$M/GmsCore/sysconfig-com.google.android.gms.xml"]="etc/sysconfig/sysconfig-com.google.android.gms.xml"
-            ["$M/GmsCore/microg.xml"]="etc/microg.xml"
-            ["$M/FakeStore/privapp-permissions-com.android.vending.xml"]="etc/permissions/privapp-permissions-com.android.vending.xml"
-            ["$M/FakeStore/default-permissions-com.android.vending.xml"]="etc/default-permissions/default-permissions-com.android.vending.xml"
-          )
-
-          for src in "${!FILES[@]}"; do
-            [ -f "$src" ] || { echo "::error::Missing $src"; exit 1; }
-          done
 
           CTX_FILE="u:object_r:system_file:s0"
           label_new_dirs() {   # create missing parent dirs one level at a time, labeled
@@ -189,9 +193,9 @@ jobs:
             done
           }
 
+          [ -s microg_plan.tsv ] || { echo "::error::microg_plan.tsv is missing or empty"; exit 1; }
           while IFS=$'\t' read -r src dest; do
             [ -f "$src" ] || { echo "::error::Missing $src"; exit 1; }
-            case "$src" in *.apk) unzip -tq "$src" >/dev/null || { echo "::error::$src is not a valid APK"; exit 1; };; esac
             label_new_dirs "$(dirname "$dest")"
             sudo install -o 0 -g 0 -m 0644 "$src" "$ROOT/$dest"
             sudo setfattr -n security.selinux -v "$CTX_FILE" "$ROOT/$dest"
@@ -230,6 +234,7 @@ jobs:
           echo "$OTA_CERT_B64" | base64 -d > ota.crt
 
           OUT_FILE="microg-${{ steps.check_ota.outputs.filename }}"
+          # If using passphrases, add: --pass-avb-env-var PASSPHRASE_AVB --pass-ota-env-var PASSPHRASE_OTA
           avbroot ota patch \
             --input original_ota.zip \
             --output "$OUT_FILE" \
@@ -238,7 +243,6 @@ jobs:
             --cert-ota ota.crt \
             --rootless \
             --replace product product_patched.img
-            # If using passphrases, add: --pass-avb-env-var PASSPHRASE_AVB --pass-ota-env-var PASSPHRASE_OTA
 
           avbroot ota verify --input "$OUT_FILE" --cert-ota ota.crt
           sha256sum "$OUT_FILE" > "$OUT_FILE.sha256"
