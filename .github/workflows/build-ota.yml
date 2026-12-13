@@ -23,6 +23,9 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
       - name: Free up runner disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android
@@ -87,12 +90,11 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Download the LineageOS OTA and the microG repo
+      - name: Download the LineageOS OTA and microG components
         if: steps.check_ota.outputs.exists == 'false'
         run: |
           set -euo pipefail
           curl -fL "${{ steps.check_ota.outputs.url }}" -o original_ota.zip
-
           EXPECTED="${{ steps.check_ota.outputs.sha256 }}"
           if [ -n "$EXPECTED" ]; then
             echo "$EXPECTED  original_ota.zip" | sha256sum -c -
@@ -100,9 +102,22 @@ jobs:
             echo "::warning::The API did not provide a sha256; skipping checksum verification"
           fi
 
-          git clone --depth=1 https://github.com/lineageos4microg/android_vendor_partner_gms.git microg_repo
-          echo "=== microG repo layout ==="
-          find microg_repo -maxdepth 3 \( -name '*.apk' -o -name '*.xml' \) | sort
+          # Fake a minimal source-tree layout so the repo's own vendorsetup.sh runs unmodified
+          mkdir -p gms_top/vendor gms_top/prebuilts/sdk/tools/linux/lib
+          git clone --depth=1 https://github.com/lineageos4microg/android_vendor_partner_gms.git gms_top/vendor/partner_gms
+
+          sudo apt-get install -y apksigner
+          JAR=$(dpkg -L apksigner | grep -m1 '/apksigner\.jar$')
+          [ -n "$JAR" ] || { echo "::error::apksigner.jar not found"; exit 1; }
+          ln -s "$JAR" gms_top/prebuilts/sdk/tools/linux/lib/apksigner.jar
+
+          # Downloads every APK and verifies its signer, exactly like a LineageOS for microG build
+          (cd gms_top && bash vendor/partner_gms/vendorsetup.sh)
+
+          python3 -I .github/scripts/microg_plan.py gms_top/vendor/partner_gms \
+            gms_top/vendor/partner_gms/products/gms.mk > microg_plan.tsv
+          echo "=== microG install plan ==="
+          column -t -s $'\t' microg_plan.tsv
 
       - name: Extract product.img, add microG, and repack
         if: steps.check_ota.outputs.exists == 'false'
@@ -143,51 +158,45 @@ jobs:
           [ -n "$CTX" ] || { echo "::error::SELinux xattrs missing on product"; exit 1; }
           echo "Sample context for /product/etc: $CTX"
 
-          find_one() { find microg_repo -type f -name "$1" | head -n 1; }
-          GMS_APK=$(find_one 'GmsCore.apk')
-          STORE_APK=$(find_one 'FakeStore.apk')
-          GMS_PRIV=$(find_one 'privapp-permissions-com.google.android.gms.xml')
-          STORE_PRIV=$(find_one 'privapp-permissions-com.android.vending.xml')
-          GMS_DEFAULT=$(find_one 'default-permissions-com.google.android.gms.xml')
-          MICROG_SYSCFG=$(find_one 'microg.xml')
+          M=microg_repo
+          # source file -> destination path inside /product (mirrors the Android.mk files)
+          declare -A FILES=(
+            ["$M/GmsCore/GmsCore.apk"]="priv-app/GmsCore/GmsCore.apk"
+            ["$M/FakeStore/FakeStore.apk"]="priv-app/FakeStore/FakeStore.apk"
+            ["$M/GmsCore/privapp-permissions-com.google.android.gms.xml"]="etc/permissions/privapp-permissions-com.google.android.gms.xml"
+            ["$M/GmsCore/default-permissions-com.google.android.gms.xml"]="etc/default-permissions/default-permissions-com.google.android.gms.xml"
+            ["$M/GmsCore/sysconfig-com.google.android.gms.xml"]="etc/sysconfig/sysconfig-com.google.android.gms.xml"
+            ["$M/GmsCore/microg.xml"]="etc/microg.xml"
+            ["$M/FakeStore/privapp-permissions-com.android.vending.xml"]="etc/permissions/privapp-permissions-com.android.vending.xml"
+            ["$M/FakeStore/default-permissions-com.android.vending.xml"]="etc/default-permissions/default-permissions-com.android.vending.xml"
+          )
 
-          for f in "$GMS_APK" "$STORE_APK" "$GMS_PRIV" "$STORE_PRIV"; do
-            [ -n "$f" ] || { echo "::error::A required file is missing from the microG repo"; exit 1; }
-          done
-          for apk in "$GMS_APK" "$STORE_APK"; do
-            unzip -tq "$apk" >/dev/null || { echo "::error::$apk is not a valid APK (LFS pointer?)"; exit 1; }
+          for src in "${!FILES[@]}"; do
+            [ -f "$src" ] || { echo "::error::Missing $src"; exit 1; }
           done
 
-          ADDED=()
-          sudo mkdir -p "$ROOT/priv-app/GmsCore" "$ROOT/priv-app/FakeStore" \
-                        "$ROOT/etc/permissions" "$ROOT/etc/default-permissions" "$ROOT/etc/sysconfig"
-          sudo cp "$GMS_APK"   "$ROOT/priv-app/GmsCore/GmsCore.apk"
-          sudo cp "$STORE_APK" "$ROOT/priv-app/FakeStore/FakeStore.apk"
-          sudo cp "$GMS_PRIV"   "$ROOT/etc/permissions/"
-          sudo cp "$STORE_PRIV" "$ROOT/etc/permissions/"
-          ADDED+=("$ROOT/priv-app/GmsCore" "$ROOT/priv-app/FakeStore"
-                  "$ROOT/etc/permissions/$(basename "$GMS_PRIV")"
-                  "$ROOT/etc/permissions/$(basename "$STORE_PRIV")")
-          if [ -n "$GMS_DEFAULT" ]; then
-            sudo cp "$GMS_DEFAULT" "$ROOT/etc/default-permissions/"
-            ADDED+=("$ROOT/etc/default-permissions/$(basename "$GMS_DEFAULT")")
-          fi
-          if [ -n "$MICROG_SYSCFG" ]; then
-            sudo cp "$MICROG_SYSCFG" "$ROOT/etc/sysconfig/"
-            ADDED+=("$ROOT/etc/sysconfig/$(basename "$MICROG_SYSCFG")")
-          fi
+          CTX_FILE="u:object_r:system_file:s0"
+          label_new_dirs() {   # create missing parent dirs one level at a time, labeled
+            local rel=$1 path="$ROOT"
+            IFS=/ read -ra parts <<< "$rel"
+            for part in "${parts[@]}"; do
+              path="$path/$part"
+              if [ ! -d "$path" ]; then
+                sudo mkdir "$path"
+                sudo chmod 0755 "$path"
+                sudo setfattr -n security.selinux -v "$CTX_FILE" "$path"
+              fi
+            done
+          }
 
-          sudo chown -R 0:0 "${ADDED[@]}"
-          sudo find "${ADDED[@]}" -type d -exec chmod 0755 {} +
-          sudo find "${ADDED[@]}" -type f -exec chmod 0644 {} +
-          for p in "${ADDED[@]}"; do
-            sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$p"
-            [ -d "$p" ] && sudo find "$p" -mindepth 1 -exec setfattr -n security.selinux -v "u:object_r:system_file:s0" {} \;
-          done
-          for d in "$ROOT/etc/default-permissions" "$ROOT/etc/sysconfig"; do
-            sudo getfattr -n security.selinux "$d" >/dev/null 2>&1 || \
-              sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$d"
-          done
+          while IFS=$'\t' read -r src dest; do
+            [ -f "$src" ] || { echo "::error::Missing $src"; exit 1; }
+            case "$src" in *.apk) unzip -tq "$src" >/dev/null || { echo "::error::$src is not a valid APK"; exit 1; };; esac
+            label_new_dirs "$(dirname "$dest")"
+            sudo install -o 0 -g 0 -m 0644 "$src" "$ROOT/$dest"
+            sudo setfattr -n security.selinux -v "$CTX_FILE" "$ROOT/$dest"
+            echo "Installed /product/$dest"
+          done < microg_plan.tsv
 
           if [ "$FSTYPE" = ext4 ]; then
             sudo umount "$ROOT"
