@@ -29,17 +29,19 @@ jobs:
           df -h
 
       - name: Install tools (avbroot, erofs-utils, jq, attr)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y erofs-utils attr jq curl unzip
           fsck.erofs --help 2>&1 | head -n 3 || true
 
-          AVBROOT_URL=$(curl -fsSL https://api.github.com/repos/chenxiaolong/avbroot/releases/latest \
-            | jq -r '.assets[] | select(.name | test("x86_64-unknown-linux-gnu\\.zip$")) | .browser_download_url')
-          [ -n "$AVBROOT_URL" ] && [ "$AVBROOT_URL" != "null" ] || { echo "::error::Could not find an avbroot release asset"; exit 1; }
-
-          curl -fL "$AVBROOT_URL" -o avbroot.zip
+          gh release download \
+            --repo chenxiaolong/avbroot \
+            --pattern '*x86_64-unknown-linux-gnu.zip' \
+            --output avbroot.zip \
+            --clobber
           unzip -o avbroot.zip -d avbroot_dl
           sudo install -m 0755 avbroot_dl/avbroot /usr/local/bin/avbroot
           avbroot --version
