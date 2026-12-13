@@ -1,0 +1,219 @@
+name: Build LineageOS + microG Signed OTA
+
+on:
+  schedule:
+    - cron: '0 3 * * 3' # Every Wednesday at 10:00 AM Vietnam time (03:00 UTC)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ota
+  cancel-in-progress: false
+
+jobs:
+  build-ota:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      DEVICE: lynx
+      GH_REPO: ${{ github.repository }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Free up runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android
+          df -h
+
+      - name: Install tools (avbroot, erofs-utils, jq, attr)
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y erofs-utils attr jq curl unzip
+          fsck.erofs --help 2>&1 | head -n 3 || true
+
+          AVBROOT_URL=$(curl -fsSL https://api.github.com/repos/chenxiaolong/avbroot/releases/latest \
+            | jq -r '.assets[] | select(.name | test("x86_64-unknown-linux-gnu\\.zip$")) | .browser_download_url')
+          [ -n "$AVBROOT_URL" ] && [ "$AVBROOT_URL" != "null" ] || { echo "::error::Could not find an avbroot release asset"; exit 1; }
+
+          curl -fL "$AVBROOT_URL" -o avbroot.zip
+          unzip -o avbroot.zip -d avbroot_dl
+          sudo install -m 0755 avbroot_dl/avbroot /usr/local/bin/avbroot
+          avbroot --version
+
+      - name: Check for the latest LineageOS build for ${{ env.DEVICE }}
+        id: check_ota
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          API_JSON=$(curl -fsSL "https://download.lineageos.org/api/v2/devices/${DEVICE}/builds")
+
+          # Sort by date descending instead of trusting the order of .[0]
+          LATEST=$(echo "$API_JSON" | jq 'sort_by(.date) | reverse | .[0]')
+          LATEST_URL=$(echo "$LATEST"  | jq -r '[.files[] | select(.filename | endswith(".zip"))][0].url')
+          LATEST_FILE=$(echo "$LATEST" | jq -r '[.files[] | select(.filename | endswith(".zip"))][0].filename')
+          LATEST_SHA=$(echo "$LATEST"  | jq -r '[.files[] | select(.filename | endswith(".zip"))][0].sha256 // empty')
+          BUILD_DATE=$(echo "$LATEST"  | jq -r '.date')
+
+          for v in "$LATEST_URL" "$LATEST_FILE" "$BUILD_DATE"; do
+            [ -n "$v" ] && [ "$v" != "null" ] || { echo "::error::Failed to parse the LineageOS API response"; echo "$LATEST"; exit 1; }
+          done
+
+          # If date is a Unix timestamp, convert it to YYYYMMDD
+          if [[ "$BUILD_DATE" =~ ^[0-9]+$ ]]; then
+            BUILD_DATE=$(date -u -d "@$BUILD_DATE" +%Y%m%d)
+          else
+            BUILD_DATE=$(echo "$BUILD_DATE" | tr -cd '0-9' | cut -c1-8)
+          fi
+          TAG_NAME="lineage-${DEVICE}-${BUILD_DATE}"
+
+          {
+            echo "url=$LATEST_URL"
+            echo "filename=$LATEST_FILE"
+            echo "sha256=$LATEST_SHA"
+            echo "tag=$TAG_NAME"
+          } >> "$GITHUB_OUTPUT"
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release $TAG_NAME already exists, skipping."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download the LineageOS OTA and the microG repo
+        if: steps.check_ota.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          curl -fL "${{ steps.check_ota.outputs.url }}" -o original_ota.zip
+
+          EXPECTED="${{ steps.check_ota.outputs.sha256 }}"
+          if [ -n "$EXPECTED" ]; then
+            echo "$EXPECTED  original_ota.zip" | sha256sum -c -
+          else
+            echo "::warning::The API did not provide a sha256; skipping checksum verification"
+          fi
+
+          git clone --depth=1 https://github.com/lineageos4microg/android_vendor_partner_gms.git microg_repo
+          echo "=== microG repo layout ==="
+          find microg_repo -maxdepth 3 \( -name '*.apk' -o -name '*.xml' \) | sort
+
+      - name: Extract product.img, add microG, and repack as EROFS
+        if: steps.check_ota.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          avbroot ota extract --input original_ota.zip --directory extracted --partition product
+          sudo fsck.erofs --extract=product_root --xattrs extracted/product.img
+
+          # Make sure SELinux xattrs survived extraction (losing them means a bootloop)
+          CTX=$(sudo getfattr --only-values -n security.selinux product_root/etc 2>/dev/null || true)
+          [ -n "$CTX" ] || { echo "::error::Extraction did not preserve SELinux xattrs (is erofs-utils too old?)"; exit 1; }
+          echo "Sample context for /product/etc: $CTX"
+
+          # Locate files in the microG repo (don't hard-code paths)
+          find_one() { find microg_repo -type f -name "$1" | head -n 1; }
+          GMS_APK=$(find_one 'GmsCore.apk')
+          STORE_APK=$(find_one 'FakeStore.apk')
+          GMS_PRIV=$(find_one 'privapp-permissions-com.google.android.gms.xml')
+          STORE_PRIV=$(find_one 'privapp-permissions-com.android.vending.xml')
+          GMS_DEFAULT=$(find_one 'default-permissions-com.google.android.gms.xml')
+          MICROG_SYSCFG=$(find_one 'microg.xml')
+
+          for f in "$GMS_APK" "$STORE_APK" "$GMS_PRIV" "$STORE_PRIV"; do
+            [ -n "$f" ] || { echo "::error::A required file is missing from the microG repo"; exit 1; }
+          done
+
+          # Catch Git LFS pointer files masquerading as APKs
+          for apk in "$GMS_APK" "$STORE_APK"; do
+            unzip -tq "$apk" >/dev/null || { echo "::error::$apk is not a valid APK (LFS pointer?)"; exit 1; }
+          done
+
+          ADDED=()
+          sudo mkdir -p product_root/priv-app/GmsCore product_root/priv-app/FakeStore \
+                        product_root/etc/permissions product_root/etc/default-permissions product_root/etc/sysconfig
+
+          sudo cp "$GMS_APK"   product_root/priv-app/GmsCore/GmsCore.apk
+          sudo cp "$STORE_APK" product_root/priv-app/FakeStore/FakeStore.apk
+          sudo cp "$GMS_PRIV"   product_root/etc/permissions/
+          sudo cp "$STORE_PRIV" product_root/etc/permissions/
+          ADDED+=(product_root/priv-app/GmsCore product_root/priv-app/FakeStore
+                  "product_root/etc/permissions/$(basename "$GMS_PRIV")"
+                  "product_root/etc/permissions/$(basename "$STORE_PRIV")")
+
+          if [ -n "$GMS_DEFAULT" ]; then
+            sudo cp "$GMS_DEFAULT" product_root/etc/default-permissions/
+            ADDED+=("product_root/etc/default-permissions/$(basename "$GMS_DEFAULT")")
+          fi
+          if [ -n "$MICROG_SYSCFG" ]; then
+            sudo cp "$MICROG_SYSCFG" product_root/etc/sysconfig/
+            ADDED+=("product_root/etc/sysconfig/$(basename "$MICROG_SYSCFG")")
+          fi
+
+          # Set UNIX permissions and SELinux context on everything we added
+          sudo chown -R 0:0 "${ADDED[@]}"
+          sudo find "${ADDED[@]}" -type d -exec chmod 0755 {} +
+          sudo find "${ADDED[@]}" -type f -exec chmod 0644 {} +
+          for p in "${ADDED[@]}"; do
+            sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$p"
+            if [ -d "$p" ]; then
+              sudo find "$p" -mindepth 1 -exec setfattr -n security.selinux -v "u:object_r:system_file:s0" {} \;
+            fi
+          done
+          # Label newly created directories (if the original image didn't have them)
+          for d in product_root/etc/default-permissions product_root/etc/sysconfig; do
+            sudo getfattr -n security.selinux "$d" >/dev/null 2>&1 || \
+              sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$d"
+          done
+
+          sudo mkfs.erofs -zlz4hc,9 -T 1230768000 --mount-point=/product product_patched.img product_root/
+          sudo chown "$USER:$USER" product_patched.img
+
+          ORIG=$(stat -c %s extracted/product.img)
+          NEW=$(stat -c %s product_patched.img)
+          echo "Original product: $ORIG bytes | Patched product: $NEW bytes | Delta: $((NEW - ORIG)) bytes"
+
+      - name: Re-sign the full OTA package with avbroot
+        if: steps.check_ota.outputs.exists == 'false'
+        env:
+          AVB_KEY_B64: ${{ secrets.AVB_KEY_B64 }}
+          OTA_KEY_B64: ${{ secrets.OTA_KEY_B64 }}
+          OTA_CERT_B64: ${{ secrets.OTA_CERT_B64 }}
+          # Uncomment if your keys are passphrase-protected (and add the matching secrets):
+          # PASSPHRASE_AVB: ${{ secrets.PASSPHRASE_AVB }}
+          # PASSPHRASE_OTA: ${{ secrets.PASSPHRASE_OTA }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f avb.key ota.key ota.crt' EXIT
+          echo "$AVB_KEY_B64" | base64 -d > avb.key
+          echo "$OTA_KEY_B64" | base64 -d > ota.key
+          echo "$OTA_CERT_B64" | base64 -d > ota.crt
+
+          OUT_FILE="microg-${{ steps.check_ota.outputs.filename }}"
+          avbroot ota patch \
+            --input original_ota.zip \
+            --output "$OUT_FILE" \
+            --key-avb avb.key \
+            --key-ota ota.key \
+            --cert-ota ota.crt \
+            --rootless \
+            --replace product product_patched.img
+            # If using passphrases, add: --pass-avb-env-var PASSPHRASE_AVB --pass-ota-env-var PASSPHRASE_OTA
+
+          avbroot ota verify --input "$OUT_FILE" --cert-ota ota.crt
+          sha256sum "$OUT_FILE" > "$OUT_FILE.sha256"
+
+      - name: Publish the signed build to GitHub Releases
+        if: steps.check_ota.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OUT_FILE="microg-${{ steps.check_ota.outputs.filename }}"
+          gh release create "${{ steps.check_ota.outputs.tag }}" "$OUT_FILE" "$OUT_FILE.sha256" \
+            --title "LineageOS + microG (${{ steps.check_ota.outputs.tag }})" \
+            --notes "Automatically built from ${{ steps.check_ota.outputs.filename }} and signed with a custom AVB key."
