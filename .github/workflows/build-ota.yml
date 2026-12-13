@@ -249,6 +249,7 @@ jobs:
             --key-ota ota.key \
             --cert-ota ota.crt \
             --rootless \
+            --clear-vbmeta-flags \
             --replace product product_patched.img
 
           avbroot ota verify --input "$OUT_FILE" --cert-ota ota.crt
