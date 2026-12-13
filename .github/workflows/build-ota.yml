@@ -104,19 +104,45 @@ jobs:
           echo "=== microG repo layout ==="
           find microg_repo -maxdepth 3 \( -name '*.apk' -o -name '*.xml' \) | sort
 
-      - name: Extract product.img, add microG, and repack as EROFS
+      - name: Extract product.img, add microG, and repack
         if: steps.check_ota.outputs.exists == 'false'
         run: |
           set -euo pipefail
+          sudo apt-get install -y e2fsprogs
           avbroot ota extract --input original_ota.zip --directory extracted --partition product
-          sudo fsck.erofs --extract=product_root --xattrs extracted/product.img
 
-          # Make sure SELinux xattrs survived extraction (losing them means a bootloop)
-          CTX=$(sudo getfattr --only-values -n security.selinux product_root/etc 2>/dev/null || true)
-          [ -n "$CTX" ] || { echo "::error::Extraction did not preserve SELinux xattrs (is erofs-utils too old?)"; exit 1; }
+          IMG=extracted/product.img
+          FSTYPE=$(sudo blkid -o value -s TYPE "$IMG" || true)
+          echo "Detected product filesystem: ${FSTYPE:-unknown}"
+          file "$IMG"
+
+          ROOT=product_root
+          case "$FSTYPE" in
+            ext4)
+              # Drop the AVB footer/hashtree past the end of the filesystem, then grow for room
+              BLOCKS=$(sudo dumpe2fs -h "$IMG" 2>/dev/null | awk -F: '/^Block count/{gsub(/ /,"",$2);print $2}')
+              BSIZE=$(sudo dumpe2fs -h "$IMG" 2>/dev/null | awk -F: '/^Block size/{gsub(/ /,"",$2);print $2}')
+              cp "$IMG" product_patched.img
+              truncate -s $((BLOCKS * BSIZE)) product_patched.img
+              sudo e2fsck -fy product_patched.img || [ $? -le 1 ]
+              # Android ext4 images may be marked read-only / shared_blocks
+              sudo tune2fs -O ^read-only product_patched.img 2>/dev/null || true
+              truncate -s +256M product_patched.img
+              sudo resize2fs product_patched.img
+              mkdir -p "$ROOT"
+              sudo mount -o loop,rw product_patched.img "$ROOT"
+              ;;
+            erofs)
+              sudo fsck.erofs --extract="$ROOT" --xattrs "$IMG"
+              ;;
+            *)
+              echo "::error::Unsupported product filesystem: '${FSTYPE}'"; exit 1 ;;
+          esac
+
+          CTX=$(sudo getfattr --only-values -n security.selinux "$ROOT/etc" 2>/dev/null || true)
+          [ -n "$CTX" ] || { echo "::error::SELinux xattrs missing on product"; exit 1; }
           echo "Sample context for /product/etc: $CTX"
 
-          # Locate files in the microG repo (don't hard-code paths)
           find_one() { find microg_repo -type f -name "$1" | head -n 1; }
           GMS_APK=$(find_one 'GmsCore.apk')
           STORE_APK=$(find_one 'FakeStore.apk')
@@ -128,53 +154,52 @@ jobs:
           for f in "$GMS_APK" "$STORE_APK" "$GMS_PRIV" "$STORE_PRIV"; do
             [ -n "$f" ] || { echo "::error::A required file is missing from the microG repo"; exit 1; }
           done
-
-          # Catch Git LFS pointer files masquerading as APKs
           for apk in "$GMS_APK" "$STORE_APK"; do
             unzip -tq "$apk" >/dev/null || { echo "::error::$apk is not a valid APK (LFS pointer?)"; exit 1; }
           done
 
           ADDED=()
-          sudo mkdir -p product_root/priv-app/GmsCore product_root/priv-app/FakeStore \
-                        product_root/etc/permissions product_root/etc/default-permissions product_root/etc/sysconfig
-
-          sudo cp "$GMS_APK"   product_root/priv-app/GmsCore/GmsCore.apk
-          sudo cp "$STORE_APK" product_root/priv-app/FakeStore/FakeStore.apk
-          sudo cp "$GMS_PRIV"   product_root/etc/permissions/
-          sudo cp "$STORE_PRIV" product_root/etc/permissions/
-          ADDED+=(product_root/priv-app/GmsCore product_root/priv-app/FakeStore
-                  "product_root/etc/permissions/$(basename "$GMS_PRIV")"
-                  "product_root/etc/permissions/$(basename "$STORE_PRIV")")
-
+          sudo mkdir -p "$ROOT/priv-app/GmsCore" "$ROOT/priv-app/FakeStore" \
+                        "$ROOT/etc/permissions" "$ROOT/etc/default-permissions" "$ROOT/etc/sysconfig"
+          sudo cp "$GMS_APK"   "$ROOT/priv-app/GmsCore/GmsCore.apk"
+          sudo cp "$STORE_APK" "$ROOT/priv-app/FakeStore/FakeStore.apk"
+          sudo cp "$GMS_PRIV"   "$ROOT/etc/permissions/"
+          sudo cp "$STORE_PRIV" "$ROOT/etc/permissions/"
+          ADDED+=("$ROOT/priv-app/GmsCore" "$ROOT/priv-app/FakeStore"
+                  "$ROOT/etc/permissions/$(basename "$GMS_PRIV")"
+                  "$ROOT/etc/permissions/$(basename "$STORE_PRIV")")
           if [ -n "$GMS_DEFAULT" ]; then
-            sudo cp "$GMS_DEFAULT" product_root/etc/default-permissions/
-            ADDED+=("product_root/etc/default-permissions/$(basename "$GMS_DEFAULT")")
+            sudo cp "$GMS_DEFAULT" "$ROOT/etc/default-permissions/"
+            ADDED+=("$ROOT/etc/default-permissions/$(basename "$GMS_DEFAULT")")
           fi
           if [ -n "$MICROG_SYSCFG" ]; then
-            sudo cp "$MICROG_SYSCFG" product_root/etc/sysconfig/
-            ADDED+=("product_root/etc/sysconfig/$(basename "$MICROG_SYSCFG")")
+            sudo cp "$MICROG_SYSCFG" "$ROOT/etc/sysconfig/"
+            ADDED+=("$ROOT/etc/sysconfig/$(basename "$MICROG_SYSCFG")")
           fi
 
-          # Set UNIX permissions and SELinux context on everything we added
           sudo chown -R 0:0 "${ADDED[@]}"
           sudo find "${ADDED[@]}" -type d -exec chmod 0755 {} +
           sudo find "${ADDED[@]}" -type f -exec chmod 0644 {} +
           for p in "${ADDED[@]}"; do
             sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$p"
-            if [ -d "$p" ]; then
-              sudo find "$p" -mindepth 1 -exec setfattr -n security.selinux -v "u:object_r:system_file:s0" {} \;
-            fi
+            [ -d "$p" ] && sudo find "$p" -mindepth 1 -exec setfattr -n security.selinux -v "u:object_r:system_file:s0" {} \;
           done
-          # Label newly created directories (if the original image didn't have them)
-          for d in product_root/etc/default-permissions product_root/etc/sysconfig; do
+          for d in "$ROOT/etc/default-permissions" "$ROOT/etc/sysconfig"; do
             sudo getfattr -n security.selinux "$d" >/dev/null 2>&1 || \
               sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$d"
           done
 
-          sudo mkfs.erofs -zlz4hc,9 -T 1230768000 --mount-point=/product product_patched.img product_root/
+          if [ "$FSTYPE" = ext4 ]; then
+            sudo umount "$ROOT"
+            sudo e2fsck -fy product_patched.img || [ $? -le 1 ]
+            sudo resize2fs -M product_patched.img   # shrink back to minimum
+            sudo e2fsck -fy product_patched.img || [ $? -le 1 ]
+          else
+            sudo mkfs.erofs -zlz4hc,9 -T 1230768000 --mount-point=/product product_patched.img "$ROOT/"
+          fi
           sudo chown "$USER:$USER" product_patched.img
 
-          ORIG=$(stat -c %s extracted/product.img)
+          ORIG=$(stat -c %s "$IMG")
           NEW=$(stat -c %s product_patched.img)
           echo "Original product: $ORIG bytes | Patched product: $NEW bytes | Delta: $((NEW - ORIG)) bytes"
 
