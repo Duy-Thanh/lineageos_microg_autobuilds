@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: '0 3 * * 3' # Every Wednesday at 10:00 AM Vietnam time (03:00 UTC)
   workflow_dispatch:
+    inputs:
+      variants:
+        description: Which variants to build
+        type: choice
+        options: [all, rootless, magisk]
+        default: all
 
 permissions:
   contents: write
@@ -15,7 +21,7 @@ concurrency:
 jobs:
   build-ota:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       DEVICE: lynx
       GH_REPO: ${{ github.repository }}
@@ -23,6 +29,12 @@ jobs:
       GMS_PRODUCT_MK: products/gms.mk
       # Fixed list of images shipped in the fastboot package (nothing else is ever fastboot-flashed)
       FASTBOOT_PARTS: boot dtbo vendor_kernel_boot vendor_boot
+      # Scheduled runs build everything; manual runs build what was chosen
+      VARIANTS_INPUT: ${{ github.event.inputs.variants || 'all' }}
+      # Magisk settings (repository variables). Pinned version + pinned hash: never "latest".
+      MAGISK_VERSION: ${{ vars.MAGISK_VERSION }}
+      MAGISK_APK_SHA256: ${{ vars.MAGISK_APK_SHA256 }}
+      MAGISK_PREINIT_DEVICE: ${{ vars.MAGISK_PREINIT_DEVICE }}
     defaults:
       run:
         shell: bash
@@ -53,6 +65,34 @@ jobs:
           sudo install -m 0755 avbroot_dl/avbroot /usr/local/bin/avbroot
           avbroot --version
           java -version
+
+      - name: Decide which variants to build
+        id: variants
+        run: |
+          set -euo pipefail
+          case "$VARIANTS_INPUT" in
+            all)      WANT="rootless magisk" ;;
+            rootless) WANT="rootless" ;;
+            magisk)   WANT="magisk" ;;
+            *) echo "::error::Unknown variants input: $VARIANTS_INPUT"; exit 1 ;;
+          esac
+
+          LIST=""
+          for v in $WANT; do
+            if [ "$v" = magisk ]; then
+              if [ -z "$MAGISK_VERSION" ] || [ -z "$MAGISK_PREINIT_DEVICE" ]; then
+                MSG="Magisk variant skipped: set repository variables MAGISK_VERSION and MAGISK_PREINIT_DEVICE"
+                if [ "$VARIANTS_INPUT" = magisk ]; then echo "::error::$MSG"; exit 1; fi
+                echo "::warning::$MSG"
+                continue
+              fi
+            fi
+            LIST="$LIST $v"
+          done
+          LIST="${LIST# }"
+          [ -n "$LIST" ] || { echo "::error::Nothing to build"; exit 1; }
+          echo "Building variants: $LIST"
+          echo "list=$LIST" >> "$GITHUB_OUTPUT"
 
       - name: Check for the latest LineageOS build for ${{ env.DEVICE }}
         id: check_ota
@@ -94,6 +134,29 @@ jobs:
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Download and verify Magisk ${{ env.MAGISK_VERSION }}
+        if: steps.check_ota.outputs.exists == 'false' && contains(steps.variants.outputs.list, 'magisk')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download "$MAGISK_VERSION" \
+            --repo topjohnwu/Magisk \
+            --pattern 'Magisk-*.apk' \
+            --output magisk.apk \
+            --clobber
+          unzip -tq magisk.apk >/dev/null || { echo "::error::magisk.apk is not a valid APK"; exit 1; }
+
+          GOT=$(sha256sum magisk.apk | cut -d' ' -f1)
+          echo "Magisk $MAGISK_VERSION sha256: $GOT"
+          if [ -z "$MAGISK_APK_SHA256" ]; then
+            echo "::error::Set repository variable MAGISK_APK_SHA256=$GOT after checking it against the official release, then run again."
+            exit 1
+          fi
+          [ "$GOT" = "$MAGISK_APK_SHA256" ] || { echo "::error::Magisk APK hash mismatch (expected $MAGISK_APK_SHA256)"; exit 1; }
+
+          apksigner verify --print-certs magisk.apk | sed -n 's/^Signer #1 certificate SHA-256 digest: /Magisk signer: /p'
 
       - name: Download the LineageOS OTA and microG components
         if: steps.check_ota.outputs.exists == 'false'
@@ -225,12 +288,13 @@ jobs:
           echo "Original product: $ORIG bytes | Patched product: $NEW bytes | Delta: $((NEW - ORIG)) bytes"
           [ "$FSTYPE" != ext4 ] || [ "$NEW" -eq "$ORIG" ] || { echo "::error::ext4 image size changed"; exit 1; }
 
-      - name: Re-sign the full OTA package with avbroot
+      - name: Re-sign the OTA for each variant with avbroot
         if: steps.check_ota.outputs.exists == 'false'
         env:
           AVB_KEY_B64: ${{ secrets.AVB_KEY_B64 }}
           OTA_KEY_B64: ${{ secrets.OTA_KEY_B64 }}
           OTA_CERT_B64: ${{ secrets.OTA_CERT_B64 }}
+          VARIANTS: ${{ steps.variants.outputs.list }}
           # Uncomment if your keys are passphrase-protected (and add the matching secrets):
           # PASSPHRASE_AVB: ${{ secrets.PASSPHRASE_AVB }}
           # PASSPHRASE_OTA: ${{ secrets.PASSPHRASE_OTA }}
@@ -245,31 +309,47 @@ jobs:
           # Public AVB key for `fastboot flash avb_custom_key` (safe to publish)
           avbroot key extract-avb -k avb.key -o avb_pkmd.bin
 
-          OUT_FILE="microg-${{ steps.check_ota.outputs.filename }}"
-          # If using passphrases, add: --pass-avb-env-var PASSPHRASE_AVB --pass-ota-env-var PASSPHRASE_OTA
-          avbroot ota patch \
-            --input original_ota.zip \
-            --output "$OUT_FILE" \
-            --key-avb avb.key \
-            --key-ota ota.key \
-            --cert-ota ota.crt \
-            --rootless \
-            --clear-vbmeta-flags \
-            --replace product product_patched.img
+          for VARIANT in $VARIANTS; do
+            case "$VARIANT" in
+              rootless)
+                OUT_FILE="microg-${{ steps.check_ota.outputs.filename }}"
+                ROOT_ARGS=(--rootless) ;;
+              magisk)
+                OUT_FILE="microg-magisk-${MAGISK_VERSION}-${{ steps.check_ota.outputs.filename }}"
+                ROOT_ARGS=(--magisk magisk.apk --magisk-preinit-device "$MAGISK_PREINIT_DEVICE") ;;
+            esac
+            echo "=== Building $VARIANT: $OUT_FILE ==="
 
-          avbroot ota verify --input "$OUT_FILE" --cert-ota ota.crt
-          sha256sum "$OUT_FILE" > "$OUT_FILE.sha256"
-          chmod 0644 avb_pkmd.bin "$OUT_FILE" "$OUT_FILE.sha256"
+            # If using passphrases, add: --pass-avb-env-var PASSPHRASE_AVB --pass-ota-env-var PASSPHRASE_OTA
+            avbroot ota patch \
+              --input original_ota.zip \
+              --output "$OUT_FILE" \
+              --key-avb avb.key \
+              --key-ota ota.key \
+              --cert-ota ota.crt \
+              "${ROOT_ARGS[@]}" \
+              --clear-vbmeta-flags \
+              --replace product product_patched.img
+
+            avbroot ota verify --input "$OUT_FILE" --cert-ota ota.crt
+            sha256sum "$OUT_FILE" > "$OUT_FILE.sha256"
+            chmod 0644 "$OUT_FILE" "$OUT_FILE.sha256"
+            echo "$OUT_FILE" >> built_otas.txt
+          done
+          chmod 0644 avb_pkmd.bin built_otas.txt
 
       - name: Build the fastboot flash package
         if: steps.check_ota.outputs.exists == 'false'
         run: |
           set -euo pipefail
-          OTA="microg-${{ steps.check_ota.outputs.filename }}"
-          PKG="${OTA%.zip}-fastboot"
+          # The listed images are identical in every variant (root only changes init_boot,
+          # which is not in the list), so one package serves all variants.
+          OTA=$(head -n 1 built_otas.txt)
+          PKG="lineage-${DEVICE}-${{ steps.check_ota.outputs.tag }}-fastboot"
+          PKG="${PKG/lineage-${DEVICE}-lineage-${DEVICE}-/lineage-${DEVICE}-}"
           PARTS="$FASTBOOT_PARTS"
 
-          # Extract exactly the fixed list from the SIGNED OTA, nothing else
+          # Extract exactly the fixed list from a SIGNED OTA, nothing else
           ARGS=()
           for p in $PARTS; do ARGS+=(--partition "$p"); done
           avbroot ota extract --input "$OTA" --directory "$PKG" "${ARGS[@]}" || {
@@ -279,12 +359,14 @@ jobs:
             [ -s "$PKG/$p.img" ] || { echo "::error::Missing $p.img"; exit 1; }
           done
           cp avb_pkmd.bin "$PKG/"
+          # Lets the web flasher (and fastboot flashall) check the package is for this device
+          echo "require board=${DEVICE}" > "$PKG/android-info.txt"
 
           {
             echo '#!/usr/bin/env bash'
             echo '# First-time install of LineageOS + microG (custom AVB key) on Pixel 7a (lynx).'
             echo '# Flashes ONLY the listed boot images + the custom AVB key. Never touches bootloader/firmware.'
-            echo '# Usage: ./flash-all.sh [--no-wipe]'
+            echo '# Usage: ./flash-all.sh [--wipe]'
             echo 'set -euo pipefail'
             echo 'cd "$(dirname "$0")"'
             echo "PARTS=\"$PARTS\""
@@ -303,6 +385,7 @@ jobs:
           [ -f avb_pkmd.bin ] || { echo "Missing avb_pkmd.bin"; exit 1; }
 
           echo "Will flash: $PARTS + avb_custom_key"
+          [ "${1:-}" = "--wipe" ] && echo "AND ERASE ALL DATA (userdata, metadata)"
           echo "Current bootloader: $(fastboot getvar version-bootloader 2>&1 | awk '/^version-bootloader:/{print $2}')"
           read -rp "Continue? [y/N] " ans; [ "$ans" = "y" ] || exit 1
 
@@ -311,13 +394,14 @@ jobs:
           done
           fastboot erase avb_custom_key
           fastboot flash avb_custom_key avb_pkmd.bin
-          [ "${1:-}" = "--no-wipe" ] || fastboot -w
+          # Data is kept unless explicitly asked for
+          if [ "${1:-}" = "--wipe" ]; then fastboot -w; fi
 
           cat <<'MSG'
 
           Done. Next steps:
             1. fastboot reboot recovery
-            2. Apply update -> Apply from ADB:  adb sideload <the OTA zip>
+            2. Apply update -> Apply from ADB:  adb sideload <the OTA zip you chose (rootless or magisk)>
             3. In recovery: Advanced -> Reboot to recovery, then sideload the SAME zip again
                (so both slots carry the same build)
             4. Reboot, check microG Self-Check.
@@ -331,34 +415,45 @@ jobs:
           ls -lh "$PKG"
           zip -r -9 "$PKG.zip" "$PKG"
           sha256sum "$PKG.zip" avb_pkmd.bin > fastboot-package.sha256
+          echo "$PKG" > fastboot_pkg_name.txt
 
-      - name: Publish the signed build to GitHub Releases
+      - name: Publish the signed builds to GitHub Releases
         if: steps.check_ota.outputs.exists == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          OTA="microg-${{ steps.check_ota.outputs.filename }}"
-          PKG="${OTA%.zip}-fastboot"
+          PKG=$(cat fastboot_pkg_name.txt)
+          ASSETS=("$PKG.zip" fastboot-package.sha256 avb_pkmd.bin)
+          VARIANT_LINES=""
+          while read -r OTA; do
+            ASSETS+=("$OTA" "$OTA.sha256")
+            case "$OTA" in
+              microg-magisk-*) VARIANT_LINES+="- \`$OTA\`: **with Magisk ${MAGISK_VERSION}** (root)."$'\n' ;;
+              *)               VARIANT_LINES+="- \`$OTA\`: **rootless** (recommended unless you need root)."$'\n' ;;
+            esac
+          done < built_otas.txt
 
           NOTES=$(cat <<EOF
           Automatically built from \`${{ steps.check_ota.outputs.filename }}\` and signed with a custom AVB key.
 
-          **First install** (bootloader unlocked):
-          1. Download and unzip \`$PKG.zip\`, reboot the phone to the bootloader, run \`./flash-all.sh\`.
-             It flashes only: \`$FASTBOOT_PARTS\` + \`avb_custom_key\`. Bootloader/firmware is never fastboot-flashed.
-          2. \`fastboot reboot recovery\`, then \`adb sideload $OTA\` (twice, rebooting to recovery in between).
-          3. Boot, check microG Self-Check, and only then \`fastboot flashing lock\`.
+          **Variants** (pick one OTA, keep using the same variant):
+          ${VARIANT_LINES}
+          **First install** (bootloader unlocked), either:
+          - drop the OTA zip (plus its \`.sha256\` and \`avb_pkmd.bin\`) into the web flasher, or
+          - unzip \`$PKG.zip\`, reboot to the bootloader, run \`./flash-all.sh\` (add \`--wipe\` to erase data, e.g. when coming from stock), then \`fastboot reboot recovery\` and \`adb sideload\` the OTA twice, rebooting to recovery in between.
 
-          **Updates:** \`adb sideload $OTA\` from recovery (or use Custota).
+          It flashes only \`$FASTBOOT_PARTS\` + \`avb_custom_key\` over fastboot. Bootloader/firmware is never fastboot-flashed. Data is kept unless you ask to wipe.
 
-          ⚠️ Do not install if your phone's current security patch is newer than this build's.
+          **Updates:** \`adb sideload\` the same variant from recovery (or use Custota).
+          **Magisk:** update Magisk only by installing a newer OTA from this repo, never via the app's Direct install, and never use the app's Uninstall. To drop root, install the rootless OTA.
+
+          ⚠️ Do not relock the bootloader if this build's security patch is older than the one your phone last ran while locked.
           EOF
           )
           NOTES=$(echo "$NOTES" | sed 's/^          //')
 
           gh release create "${{ steps.check_ota.outputs.tag }}" \
-            "$OTA" "$OTA.sha256" \
-            "$PKG.zip" fastboot-package.sha256 avb_pkmd.bin \
+            "${ASSETS[@]}" \
             --title "LineageOS + microG (${{ steps.check_ota.outputs.tag }})" \
             --notes "$NOTES"
