@@ -21,6 +21,8 @@ jobs:
       GH_REPO: ${{ github.repository }}
       # Product makefile from android_vendor_partner_gms that defines what gets installed
       GMS_PRODUCT_MK: products/gms.mk
+      # Fixed list of images shipped in the fastboot package (nothing else is ever fastboot-flashed)
+      FASTBOOT_PARTS: boot dtbo vendor_kernel_boot vendor_boot
     defaults:
       run:
         shell: bash
@@ -39,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y erofs-utils e2fsprogs attr jq curl unzip apksigner
+          sudo apt-get install -y erofs-utils e2fsprogs attr jq curl unzip zip apksigner
           fsck.erofs --help 2>&1 | head -n 3 || true
 
           gh release download \
@@ -240,6 +242,9 @@ jobs:
           echo "$OTA_KEY_B64" | base64 -d > ota.key
           echo "$OTA_CERT_B64" | base64 -d > ota.crt
 
+          # Public AVB key for `fastboot flash avb_custom_key` (safe to publish)
+          avbroot key extract-avb -k avb.key -o avb_pkmd.bin
+
           OUT_FILE="microg-${{ steps.check_ota.outputs.filename }}"
           # If using passphrases, add: --pass-avb-env-var PASSPHRASE_AVB --pass-ota-env-var PASSPHRASE_OTA
           avbroot ota patch \
@@ -254,6 +259,78 @@ jobs:
 
           avbroot ota verify --input "$OUT_FILE" --cert-ota ota.crt
           sha256sum "$OUT_FILE" > "$OUT_FILE.sha256"
+          chmod 0644 avb_pkmd.bin "$OUT_FILE" "$OUT_FILE.sha256"
+
+      - name: Build the fastboot flash package
+        if: steps.check_ota.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          OTA="microg-${{ steps.check_ota.outputs.filename }}"
+          PKG="${OTA%.zip}-fastboot"
+          PARTS="$FASTBOOT_PARTS"
+
+          # Extract exactly the fixed list from the SIGNED OTA, nothing else
+          ARGS=()
+          for p in $PARTS; do ARGS+=(--partition "$p"); done
+          avbroot ota extract --input "$OTA" --directory "$PKG" "${ARGS[@]}" || {
+            echo "::error::Failed to extract one of: $PARTS (is every partition present in the payload?)"; exit 1; }
+
+          for p in $PARTS; do
+            [ -s "$PKG/$p.img" ] || { echo "::error::Missing $p.img"; exit 1; }
+          done
+          cp avb_pkmd.bin "$PKG/"
+
+          {
+            echo '#!/usr/bin/env bash'
+            echo '# First-time install of LineageOS + microG (custom AVB key) on Pixel 7a (lynx).'
+            echo '# Flashes ONLY the listed boot images + the custom AVB key. Never touches bootloader/firmware.'
+            echo '# Usage: ./flash-all.sh [--no-wipe]'
+            echo 'set -euo pipefail'
+            echo 'cd "$(dirname "$0")"'
+            echo "PARTS=\"$PARTS\""
+            cat <<'EOF'
+          command -v fastboot >/dev/null || { echo "fastboot not found (install platform-tools)"; exit 1; }
+          fastboot devices | grep -q . || { echo "No device in fastboot mode (adb reboot bootloader)"; exit 1; }
+
+          PRODUCT=$(fastboot getvar product 2>&1 | awk '/^product:/{print $2}')
+          [ "$PRODUCT" = "lynx" ] || { echo "Wrong device: '$PRODUCT' (expected lynx)"; exit 1; }
+          UNLOCKED=$(fastboot getvar unlocked 2>&1 | awk '/^unlocked:/{print $2}')
+          [ "$UNLOCKED" = "yes" ] || { echo "Bootloader is locked; unlock it first"; exit 1; }
+
+          for p in $PARTS; do
+            [ -f "$p.img" ] || { echo "Missing $p.img"; exit 1; }
+          done
+          [ -f avb_pkmd.bin ] || { echo "Missing avb_pkmd.bin"; exit 1; }
+
+          echo "Will flash: $PARTS + avb_custom_key"
+          echo "Current bootloader: $(fastboot getvar version-bootloader 2>&1 | awk '/^version-bootloader:/{print $2}')"
+          read -rp "Continue? [y/N] " ans; [ "$ans" = "y" ] || exit 1
+
+          for p in $PARTS; do
+            fastboot flash "$p" "$p.img"
+          done
+          fastboot erase avb_custom_key
+          fastboot flash avb_custom_key avb_pkmd.bin
+          [ "${1:-}" = "--no-wipe" ] || fastboot -w
+
+          cat <<'MSG'
+
+          Done. Next steps:
+            1. fastboot reboot recovery
+            2. Apply update -> Apply from ADB:  adb sideload <the OTA zip>
+            3. In recovery: Advanced -> Reboot to recovery, then sideload the SAME zip again
+               (so both slots carry the same build)
+            4. Reboot, check microG Self-Check.
+            5. Only if everything works: fastboot flashing lock
+          MSG
+          EOF
+          } > "$PKG/flash-all.sh"
+          sed -i 's/^          //' "$PKG/flash-all.sh"
+          chmod +x "$PKG/flash-all.sh"
+
+          ls -lh "$PKG"
+          zip -r -9 "$PKG.zip" "$PKG"
+          sha256sum "$PKG.zip" avb_pkmd.bin > fastboot-package.sha256
 
       - name: Publish the signed build to GitHub Releases
         if: steps.check_ota.outputs.exists == 'false'
@@ -261,7 +338,27 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          OUT_FILE="microg-${{ steps.check_ota.outputs.filename }}"
-          gh release create "${{ steps.check_ota.outputs.tag }}" "$OUT_FILE" "$OUT_FILE.sha256" \
+          OTA="microg-${{ steps.check_ota.outputs.filename }}"
+          PKG="${OTA%.zip}-fastboot"
+
+          NOTES=$(cat <<EOF
+          Automatically built from \`${{ steps.check_ota.outputs.filename }}\` and signed with a custom AVB key.
+
+          **First install** (bootloader unlocked):
+          1. Download and unzip \`$PKG.zip\`, reboot the phone to the bootloader, run \`./flash-all.sh\`.
+             It flashes only: \`$FASTBOOT_PARTS\` + \`avb_custom_key\`. Bootloader/firmware is never fastboot-flashed.
+          2. \`fastboot reboot recovery\`, then \`adb sideload $OTA\` (twice, rebooting to recovery in between).
+          3. Boot, check microG Self-Check, and only then \`fastboot flashing lock\`.
+
+          **Updates:** \`adb sideload $OTA\` from recovery (or use Custota).
+
+          ⚠️ Do not install if your phone's current security patch is newer than this build's.
+          EOF
+          )
+          NOTES=$(echo "$NOTES" | sed 's/^          //')
+
+          gh release create "${{ steps.check_ota.outputs.tag }}" \
+            "$OTA" "$OTA.sha256" \
+            "$PKG.zip" fastboot-package.sha256 avb_pkmd.bin \
             --title "LineageOS + microG (${{ steps.check_ota.outputs.tag }})" \
-            --notes "Automatically built from ${{ steps.check_ota.outputs.filename }} and signed with a custom AVB key."
+            --notes "$NOTES"
