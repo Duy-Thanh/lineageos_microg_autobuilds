@@ -313,12 +313,18 @@ jobs:
             case "$VARIANT" in
               rootless)
                 OUT_FILE="microg-${{ steps.check_ota.outputs.filename }}"
-                ROOT_ARGS=(--rootless) ;;
+                ROOT_ARGS=(--rootless)
+                # LineageOS signs these chained partitions with the public AOSP test key
+                RESIGN=(boot init_boot vbmeta_vendor) ;;
               magisk)
                 OUT_FILE="microg-magisk-${MAGISK_VERSION}-${{ steps.check_ota.outputs.filename }}"
-                ROOT_ARGS=(--magisk magisk.apk --magisk-preinit-device "$MAGISK_PREINIT_DEVICE") ;;
+                ROOT_ARGS=(--magisk magisk.apk --magisk-preinit-device "$MAGISK_PREINIT_DEVICE")
+                # init_boot is modified by Magisk, so avbroot already re-signs it
+                RESIGN=(boot vbmeta_vendor) ;;
             esac
-            echo "=== Building $VARIANT: $OUT_FILE ==="
+            RESIGN_ARGS=()
+            for p in "${RESIGN[@]}"; do RESIGN_ARGS+=(--re-sign "$p"); done
+            echo "=== Building $VARIANT: $OUT_FILE (re-signing: ${RESIGN[*]}) ==="
 
             # If using passphrases, add: --pass-avb-env-var PASSPHRASE_AVB --pass-ota-env-var PASSPHRASE_OTA
             avbroot ota patch \
@@ -328,10 +334,18 @@ jobs:
               --key-ota ota.key \
               --cert-ota ota.crt \
               "${ROOT_ARGS[@]}" \
+              "${RESIGN_ARGS[@]}" \
               --clear-vbmeta-flags \
               --replace product product_patched.img
 
-            avbroot ota verify --input "$OUT_FILE" --cert-ota ota.crt
+            # Fail the build if anything is still trusted via a public test key:
+            # a locked bootloader would then accept images anyone can sign.
+            avbroot ota verify --input "$OUT_FILE" --cert-ota ota.crt 2>&1 | tee verify.log
+            if grep -q "public AOSP test key" verify.log; then
+              echo "::error::$OUT_FILE still has partitions signed with the public AOSP test key:"
+              grep "public AOSP test key" verify.log
+              exit 1
+            fi
             sha256sum "$OUT_FILE" > "$OUT_FILE.sha256"
             chmod 0644 "$OUT_FILE" "$OUT_FILE.sha256"
             echo "$OUT_FILE" >> built_otas.txt
